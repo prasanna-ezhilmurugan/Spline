@@ -1,26 +1,124 @@
 #include <GL/glew.h>
 #include <GLFW/glfw3.h>
+#include <cmath>
+#include <exception>
+#include <fstream>
+#include <glm/common.hpp>
+#include <glm/ext/vector_float2.hpp>
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/type_ptr.hpp>
 #include <iostream>
+#include <istream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
+glm::mat4 createProjection(const std::vector<glm::vec2> &points,
+                           float aspectRatio) {
+  glm::vec2 minimum = points.front();
+  glm::vec2 maximum = points.front();
+
+  for (const auto &it : points) {
+    minimum = glm::min(minimum, it);
+    maximum = glm::max(maximum, it);
+  }
+
+  glm::vec2 center = (maximum + minimum) * 0.5f;
+  glm::vec2 size = maximum - minimum;
+
+  float halfWidth = std::max(size.x * 0.5f, 0.5f);
+  float halfHeight = std::max(size.y * 0.5f, 0.5f);
+
+  // Add padding around the geometry
+  halfWidth = 1.2f * halfWidth;
+  halfHeight = 1.2f * halfHeight;
+
+  // Preserve the aspect ratio
+  halfHeight = std::max(halfHeight, halfHeight / aspectRatio);
+  halfWidth = halfWidth * aspectRatio;
+
+  // clang-format off
+  return glm::ortho(
+    center.x - halfWidth,
+    center.x + halfWidth,
+    center.y - halfHeight,
+    center.y + halfHeight,
+    -1.0f,
+    1.0f
+  );
+  // clang-format on
+}
+
+std::vector<glm::vec2> loadPoints(const std::string &filename) {
+  std::ifstream file(filename);
+
+  if (!file.is_open()) {
+    throw std::runtime_error("Unable to open file: " + filename);
+  }
+
+  std::vector<glm::vec2> points;
+
+  std::string line;
+  int lineNumber{};
+
+  while (std::getline(file, line)) {
+    lineNumber++;
+
+    // Ignoring empty lines and whitespace-only lines
+    if (line.find_first_not_of(" \t\r\n") == std::string::npos) {
+      continue;
+    }
+
+    std::istringstream stream(line);
+
+    float x, y;
+    char comma;
+
+    if (!(stream >> x >> comma >> y) || comma != ',' || !std::isfinite(x) ||
+        !std::isfinite(y)) {
+      throw std::runtime_error("Invalid point at line: " +
+                               std::to_string(lineNumber));
+    }
+
+    stream >> std::ws;
+
+    if (!stream.eof()) {
+      throw std::runtime_error("Unexpected data at line: " +
+                               std::to_string(lineNumber));
+    }
+    points.emplace_back(x, y);
+  }
+
+  if (points.size() < 2) {
+    throw std::runtime_error("At least 2 points are required");
+  }
+  return points;
+}
 const char *vertexShaderSource = R"(
     #version 330 core
 
-    layout (location = 0) in vec3 aPos;
+    layout (location = 0) in vec2 aPos;
+
+    uniform mat4 uProjection;
 
     void main()
     {
-        gl_Position = vec4(aPos, 1.0);
+        gl_Position = uProjection * vec4(aPos, 0.0, 1.0);
     }
 )";
 
 const char *fragmentShaderSource = R"(
     #version 330 core
 
+    uniform vec4 uColor;
+
     out vec4 FragColor;
 
     void main()
     {
-        FragColor = vec4(1.0, 0.5, 0.2, 1.0);
+        FragColor = uColor;
     }
 )";
 
@@ -86,56 +184,53 @@ unsigned int createShaderProgram() {
   return program;
 }
 
-int main() {
-  // 1. Initializing GLFW
-  if (!glfwInit()) {
-    std::cerr << "Failed to initialize GLFW\n";
+int main(int argc, char *argv[]) {
+
+  // 1. Load the points from the file
+  if (argc != 2) {
+    std::cerr << "Usage: Spline <point-file>\n";
     return 1;
   }
 
-  // 2. Requesting Modern OpenGL
+  std::vector<glm::vec2> points{};
+  try {
+    points = loadPoints(argv[1]);
+  } catch (const std::exception &e) {
+    std::cerr << e.what() << "\n";
+    return 1;
+  }
+
+  std::cout << "Loaded " << points.size() << " points" << std::endl;
+
+  // 2. Initialize GLFW and openGL
+  if (!glfwInit()) {
+    std::cerr << "Failed to Initialize GLFW" << std::endl;
+    return 1;
+  }
+
   glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
   glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
   glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
 
-  // 3. Creating a window
   GLFWwindow *window = glfwCreateWindow(1280, 800, "spline", nullptr, nullptr);
-
   if (!window) {
-    std::cerr << "Failed to create window \n";
+    std::cerr << "Failed to create GLFW Window" << std::endl;
     glfwTerminate();
     return 1;
   }
 
-  // 4. Activate the openGL Context
   glfwMakeContextCurrent(window);
 
-  // 5. Initialize GLEW
   glewExperimental = GL_TRUE;
-
-  GLenum result{glewInit()};
-
-  if (result != GLEW_OK) {
-    std::cerr << "Failed to Initialize GLEW : " << glewGetErrorString(result)
-              << "\n";
+  if (glewInit() != GLEW_OK) {
+    std::cerr << "Failed to initialize GLEW" << std::endl;
     glfwDestroyWindow(window);
     glfwTerminate();
     return 1;
   }
-
-  // 6. Configuring View Port
-  int height, width;
-  glfwGetFramebufferSize(window, &width, &height);
-  glViewport(0, 0, width, height);
-
-  glfwSetFramebufferSizeCallback(window,
-                                 [](GLFWwindow *, int width, int height) {
-                                   glViewport(0, 0, width, height);
-                                 });
-
-  // Enable Vertical synchronization
   glfwSwapInterval(1);
 
+  // 3. Create Shader Program
   unsigned int shaderProgram = createShaderProgram();
 
   if (!shaderProgram) {
@@ -144,69 +239,90 @@ int main() {
     return 1;
   }
 
-  // clang-format off
-  float vertices[] = {
-    -0.5f, -0.5f, 0.0f, // Vertex 0
-    0.5f, -0.5f, 0.0f, // Vertex 1
-    0.5f,  0.5f, 0.0f, // Vertex 2
-    -0.5f,  0.5f, 0.0f  // Vertex 3
-  };
+  GLint projectionLocation = glGetUniformLocation(shaderProgram, "uProjection");
+  GLint colorLocation = glGetUniformLocation(shaderProgram, "uColor");
 
-  unsigned int indices[] = {
-      0, 1, 2, // First triangle
-      0, 2, 3  // Second triangle
-  };
-  // clang-format on
+  // 4. Prepare Vertex Data
+  std::vector<float> vertices{};
+  vertices.reserve(points.size() * 2);
 
-  unsigned int VBO, VAO, EBO;
+  for (const auto &point : points) {
+    vertices.push_back(point.x);
+    vertices.push_back(point.y);
+  }
 
-  // Generate Objects
+  // 5. create VAO and VBO
+  unsigned int VAO, VBO;
+
   glGenVertexArrays(1, &VAO);
   glGenBuffers(1, &VBO);
-  glGenBuffers(1, &EBO);
 
-  // Bind VAO
   glBindVertexArray(VAO);
-  // Bind and Populate VBO
-  glBindBuffer(GL_ARRAY_BUFFER, VBO);
-  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBO);
 
-  glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
-  glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
-  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void *)0);
+  glBindBuffer(GL_ARRAY_BUFFER, VBO);
+
+  glBufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(float),
+               vertices.data(), GL_STATIC_DRAW);
+
+  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), nullptr);
 
   glEnableVertexAttribArray(0);
 
-  // unbind
   glBindBuffer(GL_ARRAY_BUFFER, 0);
   glBindVertexArray(0);
 
-  //  7. Render the Main Loop
+  GLsizei pointCount = static_cast<GLsizei>(points.size());
+
+  // 6. Render Loop
   while (!glfwWindowShouldClose(window)) {
     if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
       glfwSetWindowShouldClose(window, true);
     }
 
-    // Clear Previous Frame
+    int height{}, width{};
+
+    glfwGetFramebufferSize(window, &width, &height);
+
+    if (width == 0 || height == 0) {
+      glfwWaitEventsTimeout(0.1);
+      continue;
+    }
+
+    glViewport(0, 0, width, height);
+
+    float aspectRatio = static_cast<float>(width) / height;
+
+    glm::mat4 projection = createProjection(points, aspectRatio);
+
     glClearColor(0.07f, 0.09f, 0.13f, 1.0f);
+
     glClear(GL_COLOR_BUFFER_BIT);
 
-    // Activate Shaders
     glUseProgram(shaderProgram);
 
+    glUniformMatrix4fv(projectionLocation, 1, GL_FALSE,
+                       glm::value_ptr(projection));
+
     glBindVertexArray(VAO);
-    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, nullptr);
+
+    // Draw connected Blue Lines
+    glUniform4f(colorLocation, 0.35f, 0.65f, 1.0f, 1.0f);
+    glDrawArrays(GL_LINE_STRIP, 0, pointCount);
+
+    // Draw Orange Control Points
+    glUniform4f(colorLocation, 1.0f, 0.65f, 0.2f, 1.0f);
+    glPointSize(10.0f);
+    glDrawArrays(GL_POINTS, 0, pointCount);
 
     glfwSwapBuffers(window);
-
     glfwPollEvents();
   }
 
-  // 8. Cleanup
+  // 7. Release Resources
   glDeleteVertexArrays(1, &VAO);
   glDeleteBuffers(1, &VBO);
-  glDeleteBuffers(1, &EBO);
   glDeleteProgram(shaderProgram);
+
   glfwDestroyWindow(window);
   glfwTerminate();
 
