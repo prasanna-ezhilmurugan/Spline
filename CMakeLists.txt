@@ -17,3 +17,7 @@ target_link_libraries(Spline PRIVATE
   glfw
   GLEW::GLEW
 )
+
+target_include_directories(Spline PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)

@@ -17,6 +17,9 @@
 #include <string>
 #include <vector>
 
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
+
 glm::mat4 createProjection(const std::vector<glm::vec2> &points,
                            float aspectRatio) {
   glm::vec2 minimum = points.front();
@@ -102,25 +105,41 @@ const char *vertexShaderSource = R"(
     #version 330 core
 
     layout (location = 0) in vec2 aPos;
+    layout (location = 1) in vec2 aUV;
 
     uniform mat4 uProjection;
 
+    out vec2 vUV;
+
     void main()
     {
-        gl_Position = uProjection * vec4(aPos, 0.0, 1.0);
+      gl_Position = uProjection * vec4(aPos, 0.0, 1.0);
+
+      vUV = aUV;
     }
 )";
 
 const char *fragmentShaderSource = R"(
     #version 330 core
 
+    in vec2 vUV;
+
     uniform vec4 uColor;
+
+    uniform sampler2D uTexture;
+
+    uniform bool uUseTexture;
 
     out vec4 FragColor;
 
     void main()
     {
+      if(uUseTexture){
+        FragColor = texture(uTexture, vUV);
+      } 
+      else {
         FragColor = uColor;
+      }
     }
 )";
 
@@ -253,6 +272,7 @@ std::vector<glm::vec2> generateSpline(const std::vector<glm::vec2> &points,
 
 struct MeshData {
   std::vector<glm::vec2> vertices;
+  std::vector<glm::vec2> uvs;
   std::vector<unsigned int> indices;
 };
 
@@ -273,13 +293,20 @@ MeshData generateMesh(std::vector<glm::vec2> spline,
   MeshData mesh;
   mesh.vertices.reserve(spline.size() * 2);
   mesh.indices.reserve((spline.size() - 1) * 6);
+  mesh.uvs.reserve(spline.size() * 2);
 
-  float halfWidth = width / 2.0f;
+  float halfWidth{width / 2.0f};
+  float distance{0.0f};
+  const float repeatLength{1.0f};
 
   for (size_t i{}; i < spline.size(); i++) {
     glm::vec2 position = spline[i];
     glm::vec2 derivative = derivatives[i];
 
+    if (i > 0) {
+      distance += glm::distance(spline[i], spline[i - 1]);
+    }
+    float v = distance / repeatLength;
     float length = glm::length(derivative);
 
     if (!std::isfinite(length) || length < 0.000001f) {
@@ -296,6 +323,9 @@ MeshData generateMesh(std::vector<glm::vec2> spline,
 
     mesh.vertices.push_back(left);
     mesh.vertices.push_back(right);
+
+    mesh.uvs.emplace_back(0.0f, v);
+    mesh.uvs.emplace_back(1.0f, v);
   }
 
   // Generate Triangle Indices
@@ -315,11 +345,55 @@ MeshData generateMesh(std::vector<glm::vec2> spline,
   return mesh;
 }
 
+GLuint loadTexture(const std::string &filename) {
+  int width{}, height{}, channels{};
+  stbi_set_flip_vertically_on_load(true);
+
+  unsigned char *data =
+      stbi_load(filename.c_str(), &width, &height, &channels, STBI_rgb_alpha);
+
+  if (!data) {
+    throw std::runtime_error("Failed to load Texture: " + filename);
+  }
+
+  GLuint texture{};
+
+  glGenTextures(1, &texture);
+  glBindTexture(GL_TEXTURE_2D, texture);
+  // Texture wrapping
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+
+  // Texture filtering
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                  GL_LINEAR_MIPMAP_LINEAR);
+
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+  // upload pixel data
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA,
+               GL_UNSIGNED_BYTE, data);
+
+  glGenerateMipmap(GL_TEXTURE_2D);
+  stbi_image_free(data);
+
+  glBindTexture(GL_TEXTURE_2D, 0);
+
+  std::cout << "=================================================" << std::endl;
+  std::cout << "Texture Loaded : " << filename << std::endl;
+  std::cout << "Resolution : " << width << "X" << height << std::endl;
+  std::cout << "Original Channels : " << channels << std::endl;
+  std::cout << "=================================================" << std::endl;
+
+  return texture;
+}
+
 int main(int argc, char *argv[]) {
 
   // 1. Load the points from the file
-  if (argc != 3) {
-    std::cerr << "Usage: Spline <point-file> <width>\n";
+  if (argc != 4) {
+    std::cerr << "Usage: Spline <point-file> <texture-file> <width>\n";
     return 1;
   }
 
@@ -331,13 +405,13 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
-  float geometricWidth;
+  float geometricWidth{};
   try {
     size_t parsed = 0;
 
-    geometricWidth = std::stof(argv[2], &parsed);
+    geometricWidth = std::stof(argv[3], &parsed);
 
-    if (parsed != std::string(argv[2]).size() ||
+    if (parsed != std::string(argv[3]).size() ||
         !std::isfinite(geometricWidth) || geometricWidth <= 0.0f) {
       throw std::runtime_error("width must be positive and finite");
     }
@@ -394,6 +468,18 @@ int main(int argc, char *argv[]) {
   }
   glfwSwapInterval(1);
 
+  GLuint texture{};
+  try {
+    texture = loadTexture(argv[2]);
+  } catch (const std::exception &e) {
+    std::cerr << e.what() << "\n";
+
+    glfwDestroyWindow(window);
+    glfwTerminate();
+
+    return 1;
+  }
+
   // 3. Create Shader Program
   unsigned int shaderProgram = createShaderProgram();
 
@@ -405,6 +491,12 @@ int main(int argc, char *argv[]) {
 
   GLint projectionLocation = glGetUniformLocation(shaderProgram, "uProjection");
   GLint colorLocation = glGetUniformLocation(shaderProgram, "uColor");
+  GLint textureLocation = glGetUniformLocation(shaderProgram, "uTexture");
+  GLint useTextureLocation = glGetUniformLocation(shaderProgram, "uUseTexture");
+
+  glUseProgram(shaderProgram);
+
+  glUniform1i(textureLocation, 0);
 
   // 4. Prepare Vertex Data
   std::vector<float> vertices{};
@@ -465,11 +557,13 @@ int main(int argc, char *argv[]) {
 
   // mesh vertex and buffer
   std::vector<float> meshVertices;
-  meshVertices.reserve(mesh.vertices.size() * 2);
+  meshVertices.reserve(mesh.vertices.size() * 4);
 
-  for (const auto &vertex : mesh.vertices) {
-    meshVertices.push_back(vertex.x);
-    meshVertices.push_back(vertex.y);
+  for (size_t i{}; i < mesh.vertices.size(); i++) {
+    meshVertices.push_back(mesh.vertices.at(i).x);
+    meshVertices.push_back(mesh.vertices.at(i).y);
+    meshVertices.push_back(mesh.uvs.at(i).x);
+    meshVertices.push_back(mesh.uvs.at(i).y);
   }
 
   unsigned int meshVAO, meshVBO, meshEBO;
@@ -488,16 +582,21 @@ int main(int argc, char *argv[]) {
                mesh.indices.size() * sizeof(unsigned int), mesh.indices.data(),
                GL_STATIC_DRAW);
 
-  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(float) * 2, nullptr);
-
+  // Attribute 0: Position
+  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(float) * 4, nullptr);
   glEnableVertexAttribArray(0);
+  // Attribute 0: Texture Coordinates
+  glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+                        (void *)(2 * sizeof(float)));
+  glEnableVertexAttribArray(1);
 
   glBindVertexArray(0);
   glBindBuffer(GL_ARRAY_BUFFER, 0);
 
   GLsizei meshIndexCount = static_cast<GLsizei>(mesh.indices.size());
 
-  bool wireframe = false;
+  enum class RenderMode { Textured, Wireframe, Solid };
+  RenderMode renderMode = RenderMode::Textured;
   // 6. Render Loop
   while (!glfwWindowShouldClose(window)) {
     if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
@@ -505,11 +604,13 @@ int main(int argc, char *argv[]) {
     }
 
     if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) {
-      wireframe = true;
+      renderMode = RenderMode::Wireframe;
     }
-
-    if (glfwGetKey(window, GLFW_KEY_N) == GLFW_PRESS) {
-      wireframe = false;
+    if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS) {
+      renderMode = RenderMode::Solid;
+    }
+    if (glfwGetKey(window, GLFW_KEY_T) == GLFW_PRESS) {
+      renderMode = RenderMode::Textured;
     }
 
     int height{}, width{};
@@ -538,10 +639,25 @@ int main(int argc, char *argv[]) {
 
     // extruted mesh
     glBindVertexArray(meshVAO);
-    glUniform4f(colorLocation, 0.25f, 0.55f, 0.85f, 1.0f);
-    glPolygonMode(GL_FRONT_AND_BACK, wireframe ? GL_LINE : GL_FILL);
+
+    if (renderMode == RenderMode::Textured) {
+      glUniform1i(useTextureLocation, GL_TRUE);
+      glActiveTexture(GL_TEXTURE0);
+
+      glBindTexture(GL_TEXTURE_2D, texture);
+      glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+
+    } else {
+      glUniform1i(useTextureLocation, GL_FALSE);
+      glUniform4f(colorLocation, 0.25f, 0.55f, 0.85f, 1.0f);
+      glPolygonMode(GL_FRONT_AND_BACK,
+                    (renderMode == RenderMode::Wireframe) ? GL_LINE : GL_FILL);
+    }
+
     glDrawElements(GL_TRIANGLES, meshIndexCount, GL_UNSIGNED_INT, nullptr);
     glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+
+    glUniform1i(useTextureLocation, GL_FALSE);
 
     // Draw original control polygon
     glBindVertexArray(VAO);
@@ -564,6 +680,8 @@ int main(int argc, char *argv[]) {
   }
 
   // 7. Release Resources
+  glDeleteTextures(1, &texture);
+
   glDeleteVertexArrays(1, &meshVAO);
   glDeleteBuffers(1, &meshVBO);
   glDeleteBuffers(1, &meshEBO);
