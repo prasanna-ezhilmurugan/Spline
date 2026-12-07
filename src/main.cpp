@@ -184,6 +184,49 @@ unsigned int createShaderProgram() {
   return program;
 }
 
+glm::vec2 catmullRom(const glm::vec2 &p0, const glm::vec2 &p1,
+                     const glm::vec2 &p2, const glm::vec2 &p3, float t) {
+  float t2 = t * t;
+  float t3 = t * t2;
+
+  return 0.5f * ((2.0f * p1) + (-p0 + p2) * t +
+                 (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2 +
+                 (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3);
+}
+
+std::vector<glm::vec2> generateSpline(const std::vector<glm::vec2> &points,
+                                      int samplePerSegment) {
+  if (points.size() < 2) {
+    throw std::runtime_error("At Least 2 points required");
+  }
+
+  if (samplePerSegment < 1) {
+    throw std::runtime_error("Invalid Spline resolution");
+  }
+
+  std::vector<glm::vec2> spline{};
+
+  for (size_t i{}; i + 1 < points.size(); i++) {
+    glm::vec2 p1 = points[i];
+    glm::vec2 p2 = points[i + 1];
+
+    glm::vec2 p0 = (i == 0) ? 2.0f * p1 - p2 : points[i - 1];
+    glm::vec2 p3 = (i + 2 < points.size()) ? points[i + 2] : 2.0f * p2 - p1;
+
+    for (size_t j{}; j < samplePerSegment; j++) {
+      float t = static_cast<float>(j) / samplePerSegment;
+
+      glm::vec2 position = catmullRom(p0, p1, p2, p3, t);
+
+      spline.push_back(position);
+    }
+  }
+
+  spline.push_back(points.back());
+
+  return spline;
+}
+
 int main(int argc, char *argv[]) {
 
   // 1. Load the points from the file
@@ -200,7 +243,11 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
-  std::cout << "Loaded " << points.size() << " points" << std::endl;
+  const int samplePerSegment = 32;
+  std::vector<glm::vec2> spline = generateSpline(points, samplePerSegment);
+
+  std::cout << "Control Points: " << points.size() << std::endl;
+  std::cout << "Spline Vertices: " << spline.size() << std::endl;
 
   // 2. Initialize GLFW and openGL
   if (!glfwInit()) {
@@ -260,7 +307,6 @@ int main(int argc, char *argv[]) {
   glBindVertexArray(VAO);
 
   glBindBuffer(GL_ARRAY_BUFFER, VBO);
-
   glBufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(float),
                vertices.data(), GL_STATIC_DRAW);
 
@@ -272,6 +318,32 @@ int main(int argc, char *argv[]) {
   glBindVertexArray(0);
 
   GLsizei pointCount = static_cast<GLsizei>(points.size());
+
+  std::vector<float> splineVertices{};
+  splineVertices.reserve(spline.size() * 2);
+
+  for (const auto &vertex : spline) {
+    splineVertices.push_back(vertex.x);
+    splineVertices.push_back(vertex.y);
+  }
+
+  unsigned int splineVAO, splineVBO;
+  glGenVertexArrays(1, &splineVAO);
+  glGenBuffers(1, &splineVBO);
+
+  glBindVertexArray(splineVAO);
+
+  glBindBuffer(GL_ARRAY_BUFFER, splineVBO);
+  glBufferData(GL_ARRAY_BUFFER, splineVertices.size() * sizeof(float),
+               splineVertices.data(), GL_STATIC_DRAW);
+
+  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), nullptr);
+  glEnableVertexAttribArray(0);
+
+  glBindBuffer(GL_ARRAY_BUFFER, 0);
+  glBindVertexArray(0);
+
+  GLsizei splineCount = static_cast<GLsizei>(spline.size());
 
   // 6. Render Loop
   while (!glfwWindowShouldClose(window)) {
@@ -292,7 +364,7 @@ int main(int argc, char *argv[]) {
 
     float aspectRatio = static_cast<float>(width) / height;
 
-    glm::mat4 projection = createProjection(points, aspectRatio);
+    glm::mat4 projection = createProjection(spline, aspectRatio);
 
     glClearColor(0.07f, 0.09f, 0.13f, 1.0f);
 
@@ -303,13 +375,18 @@ int main(int argc, char *argv[]) {
     glUniformMatrix4fv(projectionLocation, 1, GL_FALSE,
                        glm::value_ptr(projection));
 
+    // Draw original control polygon
     glBindVertexArray(VAO);
-
-    // Draw connected Blue Lines
-    glUniform4f(colorLocation, 0.35f, 0.65f, 1.0f, 1.0f);
+    glUniform4f(colorLocation, 0.35f, 0.40f, 0.48f, 1.0f);
     glDrawArrays(GL_LINE_STRIP, 0, pointCount);
 
+    // Draw Smooth Catmull-Rom Spline
+    glBindVertexArray(splineVAO);
+    glUniform4f(colorLocation, 0.30f, 0.75f, 1.0f, 1.0f);
+    glDrawArrays(GL_LINE_STRIP, 0, splineCount);
+
     // Draw Orange Control Points
+    glBindVertexArray(VAO);
     glUniform4f(colorLocation, 1.0f, 0.65f, 0.2f, 1.0f);
     glPointSize(10.0f);
     glDrawArrays(GL_POINTS, 0, pointCount);
@@ -320,7 +397,9 @@ int main(int argc, char *argv[]) {
 
   // 7. Release Resources
   glDeleteVertexArrays(1, &VAO);
+  glDeleteVertexArrays(1, &splineVAO);
   glDeleteBuffers(1, &VBO);
+  glDeleteBuffers(1, &splineVBO);
   glDeleteProgram(shaderProgram);
 
   glfwDestroyWindow(window);
