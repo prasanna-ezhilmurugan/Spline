@@ -4,7 +4,9 @@
 #include <exception>
 #include <fstream>
 #include <glm/common.hpp>
+#include <glm/detail/qualifier.hpp>
 #include <glm/ext/vector_float2.hpp>
+#include <glm/geometric.hpp>
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -194,8 +196,19 @@ glm::vec2 catmullRom(const glm::vec2 &p0, const glm::vec2 &p1,
                  (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3);
 }
 
+glm::vec2 catmullRomDerivative(const glm::vec2 &p0, const glm::vec2 &p1,
+                               const glm::vec2 &p2, const glm::vec2 &p3,
+                               float t) {
+  float t2 = t * t;
+
+  return 0.5f *
+         ((-p0 + p2) + (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * 2.0f * t +
+          (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * 3.0f * t2);
+}
+
 std::vector<glm::vec2> generateSpline(const std::vector<glm::vec2> &points,
-                                      int samplePerSegment) {
+                                      int samplePerSegment,
+                                      std::vector<glm::vec2> &derivatives) {
   if (points.size() < 2) {
     throw std::runtime_error("At Least 2 points required");
   }
@@ -204,7 +217,13 @@ std::vector<glm::vec2> generateSpline(const std::vector<glm::vec2> &points,
     throw std::runtime_error("Invalid Spline resolution");
   }
 
+  size_t count = (points.size() - 1) * samplePerSegment + 1;
+
   std::vector<glm::vec2> spline{};
+  spline.reserve(count);
+
+  derivatives.clear();
+  derivatives.reserve(count);
 
   for (size_t i{}; i + 1 < points.size(); i++) {
     glm::vec2 p1 = points[i];
@@ -217,21 +236,90 @@ std::vector<glm::vec2> generateSpline(const std::vector<glm::vec2> &points,
       float t = static_cast<float>(j) / samplePerSegment;
 
       glm::vec2 position = catmullRom(p0, p1, p2, p3, t);
-
+      glm::vec2 derivative = catmullRomDerivative(p0, p1, p2, p3, t);
       spline.push_back(position);
+      derivatives.push_back(derivative);
+    }
+    // Include the endpoint exactly once
+    if (i + 2 == points.size()) {
+      spline.push_back(p2);
+
+      derivatives.push_back(catmullRomDerivative(p0, p1, p2, p3, 1.0f));
     }
   }
 
-  spline.push_back(points.back());
-
   return spline;
+}
+
+struct MeshData {
+  std::vector<glm::vec2> vertices;
+  std::vector<unsigned int> indices;
+};
+
+MeshData generateMesh(std::vector<glm::vec2> spline,
+                      std::vector<glm::vec2> derivatives, float width) {
+  if (spline.size() < 2) {
+    throw std::runtime_error("Not enough Spline samples");
+  }
+
+  if (spline.size() != derivatives.size()) {
+    throw std::runtime_error("Spline and Derivatives count does not match");
+  }
+
+  if (!std::isfinite(width) || width <= 0.0f) {
+    throw std::runtime_error("width must be positive and finite");
+  }
+
+  MeshData mesh;
+  mesh.vertices.reserve(spline.size() * 2);
+  mesh.indices.reserve((spline.size() - 1) * 6);
+
+  float halfWidth = width / 2.0f;
+
+  for (size_t i{}; i < spline.size(); i++) {
+    glm::vec2 position = spline[i];
+    glm::vec2 derivative = derivatives[i];
+
+    float length = glm::length(derivative);
+
+    if (!std::isfinite(length) || length < 0.000001f) {
+      throw std::runtime_error("Degenerate tangent at sample: " +
+                               std::to_string(i));
+    }
+
+    glm::vec2 tangent = glm::normalize(derivative);
+
+    glm::vec2 normal(-tangent.y, tangent.x);
+
+    glm::vec2 left = position + normal * halfWidth;
+    glm::vec2 right = position - normal * halfWidth;
+
+    mesh.vertices.push_back(left);
+    mesh.vertices.push_back(right);
+  }
+
+  // Generate Triangle Indices
+  for (size_t i{}; i + 1 < spline.size(); i++) {
+    unsigned int base = static_cast<unsigned int>(2 * i);
+
+    // First triangle
+    mesh.indices.push_back(base);
+    mesh.indices.push_back(base + 1);
+    mesh.indices.push_back(base + 2);
+
+    mesh.indices.push_back(base + 1);
+    mesh.indices.push_back(base + 3);
+    mesh.indices.push_back(base + 2);
+  }
+
+  return mesh;
 }
 
 int main(int argc, char *argv[]) {
 
   // 1. Load the points from the file
-  if (argc != 2) {
-    std::cerr << "Usage: Spline <point-file>\n";
+  if (argc != 3) {
+    std::cerr << "Usage: Spline <point-file> <width>\n";
     return 1;
   }
 
@@ -243,11 +331,40 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
+  float geometricWidth;
+  try {
+    size_t parsed = 0;
+
+    geometricWidth = std::stof(argv[2], &parsed);
+
+    if (parsed != std::string(argv[2]).size() ||
+        !std::isfinite(geometricWidth) || geometricWidth <= 0.0f) {
+      throw std::runtime_error("width must be positive and finite");
+    }
+  } catch (const std::exception &e) {
+    std::cerr << e.what() << std::endl;
+    return 1;
+  }
+
   const int samplePerSegment = 32;
-  std::vector<glm::vec2> spline = generateSpline(points, samplePerSegment);
+  std::vector<glm::vec2> derivatives{};
+  std::vector<glm::vec2> spline{
+      generateSpline(points, samplePerSegment, derivatives)};
+
+  MeshData mesh;
+  try {
+    mesh = generateMesh(spline, derivatives, geometricWidth);
+  } catch (const std::exception &e) {
+    std::cerr << "Mesh generation failed" << e.what() << std::endl;
+    return 1;
+  }
 
   std::cout << "Control Points: " << points.size() << std::endl;
   std::cout << "Spline Vertices: " << spline.size() << std::endl;
+  std::cout << "Geometric Width: " << geometricWidth << std::endl;
+  std::cout << "Mesh Vertices: " << mesh.vertices.size() << std::endl;
+  std::cout << "Mesh Triangles: " << mesh.indices.size() / 3 << std::endl;
+  std::cout << "Mesh Indices: " << mesh.indices.size() << std::endl;
 
   // 2. Initialize GLFW and openGL
   if (!glfwInit()) {
@@ -327,6 +444,7 @@ int main(int argc, char *argv[]) {
     splineVertices.push_back(vertex.y);
   }
 
+  // Spline vertext and buffer
   unsigned int splineVAO, splineVBO;
   glGenVertexArrays(1, &splineVAO);
   glGenBuffers(1, &splineVBO);
@@ -345,10 +463,53 @@ int main(int argc, char *argv[]) {
 
   GLsizei splineCount = static_cast<GLsizei>(spline.size());
 
+  // mesh vertex and buffer
+  std::vector<float> meshVertices;
+  meshVertices.reserve(mesh.vertices.size() * 2);
+
+  for (const auto &vertex : mesh.vertices) {
+    meshVertices.push_back(vertex.x);
+    meshVertices.push_back(vertex.y);
+  }
+
+  unsigned int meshVAO, meshVBO, meshEBO;
+  glGenVertexArrays(1, &meshVAO);
+  glGenBuffers(1, &meshVBO);
+  glGenBuffers(1, &meshEBO);
+
+  glBindVertexArray(meshVAO);
+
+  glBindBuffer(GL_ARRAY_BUFFER, meshVBO);
+  glBufferData(GL_ARRAY_BUFFER, meshVertices.size() * sizeof(float),
+               meshVertices.data(), GL_STATIC_DRAW);
+
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, meshEBO);
+  glBufferData(GL_ELEMENT_ARRAY_BUFFER,
+               mesh.indices.size() * sizeof(unsigned int), mesh.indices.data(),
+               GL_STATIC_DRAW);
+
+  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(float) * 2, nullptr);
+
+  glEnableVertexAttribArray(0);
+
+  glBindVertexArray(0);
+  glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+  GLsizei meshIndexCount = static_cast<GLsizei>(mesh.indices.size());
+
+  bool wireframe = false;
   // 6. Render Loop
   while (!glfwWindowShouldClose(window)) {
     if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
       glfwSetWindowShouldClose(window, true);
+    }
+
+    if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) {
+      wireframe = true;
+    }
+
+    if (glfwGetKey(window, GLFW_KEY_N) == GLFW_PRESS) {
+      wireframe = false;
     }
 
     int height{}, width{};
@@ -364,7 +525,7 @@ int main(int argc, char *argv[]) {
 
     float aspectRatio = static_cast<float>(width) / height;
 
-    glm::mat4 projection = createProjection(spline, aspectRatio);
+    glm::mat4 projection = createProjection(mesh.vertices, aspectRatio);
 
     glClearColor(0.07f, 0.09f, 0.13f, 1.0f);
 
@@ -374,6 +535,13 @@ int main(int argc, char *argv[]) {
 
     glUniformMatrix4fv(projectionLocation, 1, GL_FALSE,
                        glm::value_ptr(projection));
+
+    // extruted mesh
+    glBindVertexArray(meshVAO);
+    glUniform4f(colorLocation, 0.25f, 0.55f, 0.85f, 1.0f);
+    glPolygonMode(GL_FRONT_AND_BACK, wireframe ? GL_LINE : GL_FILL);
+    glDrawElements(GL_TRIANGLES, meshIndexCount, GL_UNSIGNED_INT, nullptr);
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
 
     // Draw original control polygon
     glBindVertexArray(VAO);
@@ -396,10 +564,16 @@ int main(int argc, char *argv[]) {
   }
 
   // 7. Release Resources
+  glDeleteVertexArrays(1, &meshVAO);
+  glDeleteBuffers(1, &meshVBO);
+  glDeleteBuffers(1, &meshEBO);
+
   glDeleteVertexArrays(1, &VAO);
-  glDeleteVertexArrays(1, &splineVAO);
   glDeleteBuffers(1, &VBO);
+
+  glDeleteVertexArrays(1, &splineVAO);
   glDeleteBuffers(1, &splineVBO);
+
   glDeleteProgram(shaderProgram);
 
   glfwDestroyWindow(window);
