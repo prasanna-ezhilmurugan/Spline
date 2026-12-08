@@ -25,4 +25,8 @@ target_include_directories(Spline PRIVATE
 target_sources(Spline PRIVATE
     src/geometry/CatmullRomSpline.cpp
     src/geometry/RibbonMesh.cpp
+    src/io/PointFileReader.cpp
+    src/app/Settings.cpp
+    src/graphics/ShaderProgram.cpp
+    src/graphics/Texture2D.cpp
 )
