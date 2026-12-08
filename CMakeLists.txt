@@ -21,3 +21,8 @@ target_link_libraries(Spline PRIVATE
 target_include_directories(Spline PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/third_party
 )
+
+target_sources(Spline PRIVATE
+    src/geometry/CatmullRomSpline.cpp
+    src/geometry/RibbonMesh.cpp
+)

@@ -17,17 +17,21 @@
 #include <string>
 #include <vector>
 
+#include "geometry/CatmullRomSpline.hpp"
+#include "geometry/GeometryTypes.hpp"
+#include "geometry/RibbonMesh.hpp"
+
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 
-glm::mat4 createProjection(const std::vector<glm::vec2> &points,
+glm::mat4 createProjection(const std::vector<spline::Vertex> &vertices,
                            float aspectRatio) {
-  glm::vec2 minimum = points.front();
-  glm::vec2 maximum = points.front();
+  glm::vec2 minimum = vertices.front().postion;
+  glm::vec2 maximum = vertices.front().postion;
 
-  for (const auto &it : points) {
-    minimum = glm::min(minimum, it);
-    maximum = glm::max(maximum, it);
+  for (const auto &vertex : vertices) {
+    minimum = glm::min(minimum, vertex.postion);
+    maximum = glm::max(maximum, vertex.postion);
   }
 
   glm::vec2 center = (maximum + minimum) * 0.5f;
@@ -205,146 +209,6 @@ unsigned int createShaderProgram() {
   return program;
 }
 
-glm::vec2 catmullRom(const glm::vec2 &p0, const glm::vec2 &p1,
-                     const glm::vec2 &p2, const glm::vec2 &p3, float t) {
-  float t2 = t * t;
-  float t3 = t * t2;
-
-  return 0.5f * ((2.0f * p1) + (-p0 + p2) * t +
-                 (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2 +
-                 (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3);
-}
-
-glm::vec2 catmullRomDerivative(const glm::vec2 &p0, const glm::vec2 &p1,
-                               const glm::vec2 &p2, const glm::vec2 &p3,
-                               float t) {
-  float t2 = t * t;
-
-  return 0.5f *
-         ((-p0 + p2) + (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * 2.0f * t +
-          (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * 3.0f * t2);
-}
-
-std::vector<glm::vec2> generateSpline(const std::vector<glm::vec2> &points,
-                                      int samplePerSegment,
-                                      std::vector<glm::vec2> &derivatives) {
-  if (points.size() < 2) {
-    throw std::runtime_error("At Least 2 points required");
-  }
-
-  if (samplePerSegment < 1) {
-    throw std::runtime_error("Invalid Spline resolution");
-  }
-
-  size_t count = (points.size() - 1) * samplePerSegment + 1;
-
-  std::vector<glm::vec2> spline{};
-  spline.reserve(count);
-
-  derivatives.clear();
-  derivatives.reserve(count);
-
-  for (size_t i{}; i + 1 < points.size(); i++) {
-    glm::vec2 p1 = points[i];
-    glm::vec2 p2 = points[i + 1];
-
-    glm::vec2 p0 = (i == 0) ? 2.0f * p1 - p2 : points[i - 1];
-    glm::vec2 p3 = (i + 2 < points.size()) ? points[i + 2] : 2.0f * p2 - p1;
-
-    for (size_t j{}; j < samplePerSegment; j++) {
-      float t = static_cast<float>(j) / samplePerSegment;
-
-      glm::vec2 position = catmullRom(p0, p1, p2, p3, t);
-      glm::vec2 derivative = catmullRomDerivative(p0, p1, p2, p3, t);
-      spline.push_back(position);
-      derivatives.push_back(derivative);
-    }
-    // Include the endpoint exactly once
-    if (i + 2 == points.size()) {
-      spline.push_back(p2);
-
-      derivatives.push_back(catmullRomDerivative(p0, p1, p2, p3, 1.0f));
-    }
-  }
-
-  return spline;
-}
-
-struct MeshData {
-  std::vector<glm::vec2> vertices;
-  std::vector<glm::vec2> uvs;
-  std::vector<unsigned int> indices;
-};
-
-MeshData generateMesh(std::vector<glm::vec2> spline,
-                      std::vector<glm::vec2> derivatives, float width) {
-  if (spline.size() < 2) {
-    throw std::runtime_error("Not enough Spline samples");
-  }
-
-  if (spline.size() != derivatives.size()) {
-    throw std::runtime_error("Spline and Derivatives count does not match");
-  }
-
-  if (!std::isfinite(width) || width <= 0.0f) {
-    throw std::runtime_error("width must be positive and finite");
-  }
-
-  MeshData mesh;
-  mesh.vertices.reserve(spline.size() * 2);
-  mesh.indices.reserve((spline.size() - 1) * 6);
-  mesh.uvs.reserve(spline.size() * 2);
-
-  float halfWidth{width / 2.0f};
-  float distance{0.0f};
-  const float repeatLength{1.0f};
-
-  for (size_t i{}; i < spline.size(); i++) {
-    glm::vec2 position = spline[i];
-    glm::vec2 derivative = derivatives[i];
-
-    if (i > 0) {
-      distance += glm::distance(spline[i], spline[i - 1]);
-    }
-    float v = distance / repeatLength;
-    float length = glm::length(derivative);
-
-    if (!std::isfinite(length) || length < 0.000001f) {
-      throw std::runtime_error("Degenerate tangent at sample: " +
-                               std::to_string(i));
-    }
-
-    glm::vec2 tangent = glm::normalize(derivative);
-
-    glm::vec2 normal(-tangent.y, tangent.x);
-
-    glm::vec2 left = position + normal * halfWidth;
-    glm::vec2 right = position - normal * halfWidth;
-
-    mesh.vertices.push_back(left);
-    mesh.vertices.push_back(right);
-
-    mesh.uvs.emplace_back(0.0f, v);
-    mesh.uvs.emplace_back(1.0f, v);
-  }
-
-  // Generate Triangle Indices
-  for (size_t i{}; i + 1 < spline.size(); i++) {
-    unsigned int base = static_cast<unsigned int>(2 * i);
-
-    // First triangle
-    mesh.indices.push_back(base);
-    mesh.indices.push_back(base + 1);
-    mesh.indices.push_back(base + 2);
-
-    mesh.indices.push_back(base + 1);
-    mesh.indices.push_back(base + 3);
-    mesh.indices.push_back(base + 2);
-  }
-
-  return mesh;
-}
-
 GLuint loadTexture(const std::string &filename) {
   int width{}, height{}, channels{};
   stbi_set_flip_vertically_on_load(true);
@@ -420,16 +284,22 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
-  const int samplePerSegment = 32;
-  std::vector<glm::vec2> derivatives{};
-  std::vector<glm::vec2> spline{
-      generateSpline(points, samplePerSegment, derivatives)};
+  constexpr int kDefaultSubdivision{32};
 
-  MeshData mesh;
+  spline::sampledSpline spline;
+  spline::MeshData mesh;
+
   try {
-    mesh = generateMesh(spline, derivatives, geometricWidth);
+    const spline::CatmullRomSpline curve(points);
+
+    spline = curve.sample(kDefaultSubdivision);
+
+    const spline::RibbonSettings settings{geometricWidth, 1.0f};
+
+    mesh = spline::generateRibbonMesh(spline, settings);
+
   } catch (const std::exception &e) {
-    std::cerr << "Mesh generation failed" << e.what() << std::endl;
+    std::cerr << "Geometry generation failed : " << e.what() << std::endl;
     return 1;
   }
 
@@ -531,9 +401,9 @@ int main(int argc, char *argv[]) {
   std::vector<float> splineVertices{};
   splineVertices.reserve(spline.size() * 2);
 
-  for (const auto &vertex : spline) {
-    splineVertices.push_back(vertex.x);
-    splineVertices.push_back(vertex.y);
+  for (const auto &sample : spline) {
+    splineVertices.push_back(sample.position.x);
+    splineVertices.push_back(sample.position.y);
   }
 
   // Spline vertext and buffer
@@ -559,11 +429,12 @@ int main(int argc, char *argv[]) {
   std::vector<float> meshVertices;
   meshVertices.reserve(mesh.vertices.size() * 4);
 
-  for (size_t i{}; i < mesh.vertices.size(); i++) {
-    meshVertices.push_back(mesh.vertices.at(i).x);
-    meshVertices.push_back(mesh.vertices.at(i).y);
-    meshVertices.push_back(mesh.uvs.at(i).x);
-    meshVertices.push_back(mesh.uvs.at(i).y);
+  for (const auto &vertex : mesh.vertices) {
+    meshVertices.push_back(vertex.postion.x);
+    meshVertices.push_back(vertex.postion.y);
+
+    meshVertices.push_back(vertex.uv.x);
+    meshVertices.push_back(vertex.uv.y);
   }
 
   unsigned int meshVAO, meshVBO, meshEBO;
@@ -579,7 +450,7 @@ int main(int argc, char *argv[]) {
 
   glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, meshEBO);
   glBufferData(GL_ELEMENT_ARRAY_BUFFER,
-               mesh.indices.size() * sizeof(unsigned int), mesh.indices.data(),
+               mesh.indices.size() * sizeof(std::uint32_t), mesh.indices.data(),
                GL_STATIC_DRAW);
 
   // Attribute 0: Position
